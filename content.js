@@ -1,93 +1,25 @@
-/**
- * Processes the experience section of the profile.
- * @returns {Array<string>} An array of text content from the experience section.
- */
 function processExperienceSection() {
-  return processSection("div#experience.pv-profile-card__anchor", "experience");
+  return processSection("profile_ExperienceTopLevelSection");
 }
 
-/**
- * Processes the education section of the profile.
- * @returns {Array<string>} An array of text content from the education section.
- */
 function processEducationSection() {
-  return processSection("div#education.pv-profile-card__anchor", "education");
+  return processSection("profile_EducationTopLevelSection");
 }
 
-/**
- * General function to process a section of the profile.
- * @param {string} divSelector - The CSS selector for the section's container.
- * @param {string} sectionName - The name of the section.
- * @returns {Array<string>} An array of text content from the section.
- */
-function processSection(divSelector, sectionName) {
-  const sectionDiv = document.querySelector(divSelector);
+function processSection(testIdSubstring) {
+  const container = document.querySelector(`[data-testid*="${testIdSubstring}"]`);
+  if (!container) return [];
 
-  if (!sectionDiv) {
-    return []; // No section found
-  }
-
-  const parentSection = sectionDiv.closest("section");
-
-  if (!parentSection) {
-    return []; // No parent section found
-  }
-
-  const listItems = parentSection.querySelectorAll("li.artdeco-list__item");
-
-  const itemsToProcess = Array.from(listItems).slice(0, 4); // Limit to first 4 items
+  const items = container.querySelectorAll('div[componentkey*="entity-collection-item"]');
+  const excluded = ["show all", "see more"];
   const results = [];
 
-  itemsToProcess.forEach((item) => {
-    const text = extractTextFromListItem(item);
-    if (text) results.push(text); // Collect non-empty text
+  Array.from(items).slice(0, 4).forEach((item) => {
+    const texts = Array.from(item.querySelectorAll("p"))
+      .map((p) => p.textContent.trim())
+      .filter((t) => t && !excluded.some((phrase) => t.toLowerCase().includes(phrase)));
+    if (texts.length > 0) results.push(texts);
   });
-
-  return results;
-}
-
-/**
- * Extracts text from a list item, skipping certain phrases and alternating entries.
- * @param {Element} listItem - The list item element to process.
- * @returns {Array<string>} An array of text content from the list item.
- */
-function extractTextFromListItem(listItem) {
-  let logCounter = 0;
-  const results = [];
-
-  /**
-   * Determines if the text should be logged based on excluded phrases.
-   * @param {string} text - The text to check.
-   * @returns {boolean} True if the text should be logged.
-   */
-  function isLoggableText(text) {
-    const excludedPhrases = ["show all", "see more"];
-    return !excludedPhrases.some((phrase) =>
-      text.toLowerCase().includes(phrase)
-    );
-  }
-
-  /**
-   * Recursively processes child nodes to extract text.
-   * @param {Node} node - The node to process.
-   */
-  function processChildNodes(node) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      let textContent = node.textContent.trim();
-      if (textContent && isLoggableText(textContent)) {
-        if (logCounter % 2 === 1) {
-          results.push(textContent); // Alternate text entries
-        }
-        logCounter++;
-      }
-    } else if (node.nodeType === Node.ELEMENT_NODE) {
-      for (let child of node.childNodes) {
-        processChildNodes(child);
-      }
-    }
-  }
-
-  processChildNodes(listItem);
 
   return results;
 }
@@ -98,29 +30,26 @@ function extractTextFromListItem(listItem) {
  */
 function getProfileDetails() {
   const nameElement = document.querySelector(
-    "h1.inline.t-24.v-align-middle.break-words"
+    'a[href*="linkedin.com/in/"] h2'
   );
 
   const profilePicElement = document.querySelector(
-    "img.pv-top-card-profile-picture__image--show"
+    'div[aria-label="Profile photo"] img[src*="licdn.com"]'
   );
 
   const descriptionElement = document.querySelector(
-    "div.inline-show-more-text--is-collapsed"
+    "span[data-testid='expandable-text-box']"
   );
   const experienceDetails = processExperienceSection();
   const educationDetails = processEducationSection();
   const name = nameElement ? nameElement.textContent.trim() : null;
   const profilePicUrl = profilePicElement ? profilePicElement.src : null;
   const description = descriptionElement
-    ? Array.from(descriptionElement.childNodes) // Get all child nodes
-        .filter(
-          (node) =>
-            node.nodeType === Node.TEXT_NODE || // Include text nodes
-            (node.tagName === "SPAN" && !node.hasAttribute("aria-hidden")) // Include visible <span>
-        )
-        .map((node) => node.textContent.trim()) // Clean up text
-        .join(" ") // Join into one string
+    ? Array.from(descriptionElement.childNodes)
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.textContent.trim())
+        .filter((t) => t.length > 0)
+        .join("\n")
     : null;
 
   return {
