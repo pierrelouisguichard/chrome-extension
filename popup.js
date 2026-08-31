@@ -1,39 +1,154 @@
-document.getElementById("logName").addEventListener("click", async () => {
-  const status = document.getElementById("status");
+/**
+ * ============================================================
+ * POPUP.JS
+ * LinkedIn Profile Extractor
+ * ============================================================
+ */
 
-  // Clear previous status message
-  status.innerText = "";
+const status = document.getElementById("status");
+const logNameButton = document.getElementById("logName");
 
-  // Query the active tab in the current window.
-  chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
-    if (chrome.runtime.lastError) {
-      status.innerText = `Error querying tabs: ${chrome.runtime.lastError.message}`;
-      return;
-    }
+/**
+ * Update the popup status.
+ */
+function updateStatus(message) {
+  if (!status) return;
 
-    if (!tabs[0]) {
-      status.innerText = "No active tab found!";
-      return;
-    }
+  status.innerText = message;
 
-    // Send a message to the content script in the active tab to get profile details.
-    chrome.tabs.sendMessage(
-      tabs[0].id,
-      { action: "getProfileDetails" },
-      async (response) => {
-        // Make this function async
-        if (chrome.runtime.lastError) {
-          status.innerText = `Error sending message: ${chrome.runtime.lastError.message}`;
-          return;
-        }
+  console.log("[Popup]", message);
+}
 
-        if (response && response.name) {
+/**
+ * Add a progress message without replacing previous messages.
+ */
+function appendStatus(message) {
+  if (!status) return;
+
+  const line = document.createElement("div");
+  line.innerText = message;
+
+  status.appendChild(line);
+
+  console.log("[Popup]", message);
+}
+
+/**
+ * Clear popup status.
+ */
+function clearStatus() {
+  if (!status) return;
+
+  status.innerHTML = "";
+}
+
+/**
+ * Listen for progress messages from content.js.
+ */
+chrome.runtime.onMessage.addListener((message) => {
+  if (!message) return;
+
+  if (message.action === "extractionProgress") {
+    appendStatus(message.message);
+  }
+});
+
+/**
+ * ============================================================
+ * LOG PROFILE BUTTON
+ * ============================================================
+ */
+
+logNameButton.addEventListener("click", async () => {
+  clearStatus();
+
+  appendStatus("🚀 Starting LinkedIn profile extraction...");
+
+  // ----------------------------------------------------------
+  // Get active tab.
+  // ----------------------------------------------------------
+
+  chrome.tabs.query(
+    {
+      active: true,
+      currentWindow: true,
+    },
+    async (tabs) => {
+      if (chrome.runtime.lastError) {
+        updateStatus(
+          `❌ Error querying tabs: ${chrome.runtime.lastError.message}`
+        );
+
+        return;
+      }
+
+      if (!tabs || !tabs[0]) {
+        updateStatus("❌ No active tab found.");
+
+        return;
+      }
+
+      const tab = tabs[0];
+
+      appendStatus("🔎 Checking active LinkedIn tab...");
+
+      // --------------------------------------------------------
+      // Send request to content script.
+      // --------------------------------------------------------
+
+      chrome.tabs.sendMessage(
+        tab.id,
+        {
+          action: "getProfileDetails",
+        },
+        async (response) => {
+          if (chrome.runtime.lastError) {
+            updateStatus(
+              `❌ Error communicating with LinkedIn page: ${chrome.runtime.lastError.message}`
+            );
+
+            return;
+          }
+
+          if (!response) {
+            updateStatus("❌ No response received from the LinkedIn page.");
+
+            return;
+          }
+
+          console.log("Received profile response:", response);
+
+          // ----------------------------------------------------
+          // Check extraction error.
+          // ----------------------------------------------------
+
+          if (response.error) {
+            updateStatus(`❌ Extraction failed: ${response.error}`);
+
+            return;
+          }
+
+          // ----------------------------------------------------
+          // Make sure name exists.
+          // ----------------------------------------------------
+
+          if (!response.name) {
+            updateStatus("❌ Could not find the LinkedIn profile name.");
+
+            return;
+          }
+
+          appendStatus(`✓ Profile extraction complete: ${response.name}`);
+
+          // ----------------------------------------------------
+          // Create VCF.
+          // ----------------------------------------------------
+
           try {
-            console.log("Received response:", response); // Debugging log
+            appendStatus("📄 Creating VCF contact...");
 
-            // Await the VCF content
             const vcfContent = await createVcf(
-              tabs[0],
+              tab,
               response.name.trim(),
               response.profilePicUrl,
               response.description,
@@ -41,55 +156,66 @@ document.getElementById("logName").addEventListener("click", async () => {
               response.educationDetails
             );
 
-            console.log("Generated VCF content:", vcfContent); // Debugging log
+            console.log("Generated VCF content:", vcfContent);
 
-            // Create a Blob from the VCF content and generate a download link.
-            const blob = new Blob([vcfContent], { type: "text/vcard" });
+            appendStatus("✓ VCF created successfully.");
+
+            // --------------------------------------------------
+            // Download VCF.
+            // --------------------------------------------------
+
+            appendStatus("⬇️ Downloading contact...");
+
+            const blob = new Blob([vcfContent], {
+              type: "text/vcard",
+            });
+
             const url = URL.createObjectURL(blob);
+
             const a = document.createElement("a");
+
             a.href = url;
             a.download = `${response.name.trim()}.vcf`;
-            document.body.appendChild(a);
-            a.click(); // Trigger the download.
 
-            // Clean up
+            document.body.appendChild(a);
+
+            a.click();
+
             document.body.removeChild(a);
+
             URL.revokeObjectURL(url);
 
-            status.innerText = `Downloaded: ${response.name}.vcf`;
+            appendStatus(`✅ Downloaded: ${response.name.trim()}.vcf`);
           } catch (error) {
-            status.innerText = `Error generating VCF: ${error.message}`;
+            console.error("Error generating VCF:", error);
+
+            appendStatus(`❌ Error generating VCF: ${error.message}`);
           }
-        } else {
-          console.log("------------ERROR--------------");
-          console.log(response);
-          console.log(response?.name);
-          console.log("------------END--------------");
-          status.innerText = "Name or Profile Picture not found!";
         }
-      }
-    );
-  });
+      );
+    }
+  );
 });
 
+/**
+ * ============================================================
+ * NAME HELPERS
+ * ============================================================
+ */
+
 function splitFullName(fullName) {
-  // Trim any extra spaces from the full name
   fullName = fullName.trim();
 
-  // Split the full name by spaces
-  const nameParts = fullName.split(" ");
+  const nameParts = fullName.split(/\s+/);
 
-  // Handle different cases based on the number of parts in the name
   const result = {
     firstName: "",
     lastName: "",
   };
 
   if (nameParts.length === 1) {
-    // If there's only one part, it's considered the first name
     result.firstName = nameParts[0];
   } else if (nameParts.length > 1) {
-    // If there are two or more parts, use the first and last parts as first name and last name
     result.firstName = nameParts[0];
     result.lastName = nameParts[nameParts.length - 1];
   }
@@ -97,20 +223,43 @@ function splitFullName(fullName) {
   return result;
 }
 
+/**
+ * ============================================================
+ * PROFILE IMAGE
+ * ============================================================
+ */
+
 async function getBase64Image(url) {
   const response = await fetch(url);
+
+  if (!response.ok) {
+    throw new Error(`Failed to fetch profile image: ${response.status}`);
+  }
+
   const blob = await response.blob();
 
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
+
     reader.readAsDataURL(blob);
+
     reader.onloadend = () => {
-      const base64data = reader.result.split(",")[1]; // Remove 'data:image/png;base64,'
-      resolve(base64data);
+      const result = reader.result || "";
+
+      const parts = result.split(",");
+
+      resolve(parts.length > 1 ? parts[1] : "");
     };
+
     reader.onerror = reject;
   });
 }
+
+/**
+ * ============================================================
+ * VCF CREATION
+ * ============================================================
+ */
 
 async function createVcf(
   tab,
@@ -121,72 +270,159 @@ async function createVcf(
   education
 ) {
   const tabUrl = tab.url || "";
-  let vcfContent = `BEGIN:VCARD\nVERSION:3.0\n`;
 
-  vcfContent += `FN:${name}\n`;
+  let vcfContent = `BEGIN:VCARD\n` + `VERSION:3.0\n`;
+
+  // ----------------------------------------------------------
+  // Full name.
+  // ----------------------------------------------------------
+
+  vcfContent += `FN:${escapeVcfText(name)}\n`;
+
   const arrFullName = splitFullName(name);
-  vcfContent += `N:${arrFullName.lastName};${arrFullName.firstName};;;\n`;
 
-  // Convert the profile picture to Base64
+  vcfContent +=
+    `N:${escapeVcfText(arrFullName.lastName)};` +
+    `${escapeVcfText(arrFullName.firstName)};;;\n`;
+
+  // ----------------------------------------------------------
+  // Profile picture.
+  // ----------------------------------------------------------
+
   if (profilePicUrl) {
     try {
       const base64Photo = await getBase64Image(profilePicUrl);
-      vcfContent += `PHOTO;ENCODING=b;TYPE=JPEG:${base64Photo}\n`;
+
+      if (base64Photo) {
+        vcfContent += `PHOTO;ENCODING=b;TYPE=JPEG:${base64Photo}\n`;
+      }
     } catch (error) {
       console.error("Error fetching profile picture:", error);
     }
   }
 
-  let org = "",
-    title = "";
+  // ----------------------------------------------------------
+  // First experience.
+  // ----------------------------------------------------------
+
+  let org = "";
+  let title = "";
 
   if (
     Array.isArray(experience) &&
     experience.length > 0 &&
     Array.isArray(experience[0])
   ) {
-    let firstExperience = experience[0];
+    const firstExperience = experience[0];
 
-    if (firstExperience[1] && isNaN(firstExperience[1].charAt(0))) {
-      org = firstExperience[1] || "";
-      title = firstExperience[0] || "";
-    } else {
-      org = firstExperience[0] || "";
-      title = firstExperience[2] || "";
+    title = firstExperience[0] || "";
+
+    if (firstExperience[1]) {
+      org = firstExperience[1];
     }
 
-    const char = String.fromCodePoint(183);
-    const index = org.indexOf(char) - 1;
-
-    if (index > -1) {
-      org = org.substring(0, index).trim();
+    // Remove employment type.
+    //
+    // Example:
+    // Howden Belgium · Full-time
+    //
+    // becomes:
+    // Howden Belgium
+    if (org.includes("·")) {
+      org = org.split("·")[0].trim();
     }
   }
 
-  if (org) vcfContent += `ORG:${org}\n`;
-  if (title) vcfContent += `TITLE:${title}\n`;
-
-  let noteContent = " -------- ABOUT -------- \n" + (description || "");
-  function formatList(list) {
-    if (!Array.isArray(list) || !list.length || !Array.isArray(list[0]))
-      return "";
-    return list.map((subList) => subList.join("\n")).join("\n\n");
+  if (org) {
+    vcfContent += `ORG:${escapeVcfText(org)}\n`;
   }
 
-  if (experience || education) {
-    noteContent +=
-      "\n\n -------- EXPERIENCE -------- \n" +
-      formatList(experience) +
-      "\n\n" +
-      " -------- EDUCATION -------- \n" +
-      formatList(education);
+  if (title) {
+    vcfContent += `TITLE:${escapeVcfText(title)}\n`;
   }
+
+  // ----------------------------------------------------------
+  // Notes.
+  // ----------------------------------------------------------
+
+  let noteContent = "";
+
+  if (description) {
+    noteContent += "-------- ABOUT --------\n";
+
+    noteContent += description;
+  }
+
+  // ----------------------------------------------------------
+  // Experience.
+  // ----------------------------------------------------------
+
+  if (Array.isArray(experience) && experience.length > 0) {
+    noteContent += "\n\n-------- EXPERIENCE --------\n";
+
+    noteContent += formatList(experience);
+  }
+
+  // ----------------------------------------------------------
+  // Education.
+  //
+  // If there is no Education section this simply does
+  // nothing.
+  // ----------------------------------------------------------
+
+  if (Array.isArray(education) && education.length > 0) {
+    noteContent += "\n\n-------- EDUCATION --------\n";
+
+    noteContent += formatList(education);
+  }
+
+  // ----------------------------------------------------------
+  // Add notes.
+  // ----------------------------------------------------------
 
   if (noteContent) {
-    vcfContent += `NOTE:${noteContent.replace(/\n/g, "\\n")}\n`;
+    vcfContent += `NOTE:${escapeVcfText(noteContent)}\n`;
   }
 
-  vcfContent += `URL:${tabUrl}\nEND:VCARD`;
+  // ----------------------------------------------------------
+  // LinkedIn profile URL.
+  // ----------------------------------------------------------
+
+  if (tabUrl) {
+    vcfContent += `URL:${escapeVcfText(tabUrl)}\n`;
+  }
+
+  vcfContent += `END:VCARD`;
 
   return vcfContent;
+}
+
+/**
+ * ============================================================
+ * VCF TEXT HELPERS
+ * ============================================================
+ */
+
+function escapeVcfText(text) {
+  if (!text) return "";
+
+  return String(text)
+    .replace(/\\/g, "\\\\")
+    .replace(/\r?\n/g, "\\n")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,");
+}
+
+/**
+ * Format arrays extracted from LinkedIn.
+ */
+function formatList(list) {
+  if (!Array.isArray(list) || list.length === 0) {
+    return "";
+  }
+
+  return list
+    .filter(Array.isArray)
+    .map((subList) => subList.filter(Boolean).join("\n"))
+    .join("\n\n");
 }
