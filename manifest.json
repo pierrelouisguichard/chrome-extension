@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn to VCF",
-  "version": "1.4",
+  "version": "1.5",
   "permissions": ["activeTab", "scripting"],
   "action": {
     "default_popup": "popup.html",

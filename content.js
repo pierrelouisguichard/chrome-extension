@@ -7,19 +7,48 @@
  * - Profile name
  * - Profile picture
  * - About / description
- * - Experience
- * - Education
+ * - ALL Experience entries loaded on the profile
+ * - ALL Education entries loaded on the profile
  *
- * Features:
- * - Defensive DOM selectors
- * - LinkedIn lazy-load Education support
- * - Education anchor scrollIntoView()
- * - Only ONE Education lazy-load attempt
- * - Live progress messages to popup
+ * Loading strategy:
+ * - Detects the actual vertical scroll container
+ * - Moves to the top
+ * - Scrolls progressively from top to bottom
+ * - Waits for LinkedIn lazy-loaded content
+ * - Continues while the page/container is still growing
+ * - Extracts profile data only after scrolling completes
  *
- * LinkedIn's DOM/classes change frequently, so this script
- * intentionally avoids relying heavily on generated CSS classes.
+ * Supported message actions:
+ * - getProfileDetails
+ * - getProfileDetailsStructured
+ * - debugEducation
+ *
+ * LinkedIn's DOM changes frequently, so this script uses
+ * defensive selectors and avoids generated CSS classes where possible.
  */
+
+/* ============================================================
+ * CONFIG
+ * ============================================================
+ */
+
+const CONFIG = {
+  scrollStep: 800,
+
+  scrollDelayMs: 400,
+
+  bottomWaitMs: 400,
+
+  initialTopWaitMs: 400,
+
+  finalWaitMs: 400,
+
+  maxScrollRounds: 200,
+
+  stableBottomRounds: 1,
+
+  bottomTolerancePx: 150,
+};
 
 /* ============================================================
  * LOGGING
@@ -46,10 +75,9 @@ function logError(...args) {
  */
 
 /**
- * Sends progress information to popup.js.
+ * Sends progress information to popup/background script.
  *
- * The popup may have been closed. That is not an error, so
- * failures here are intentionally ignored.
+ * Failure is ignored because the popup may not currently be open.
  */
 function reportProgress(message) {
   log("PROGRESS:", message);
@@ -60,8 +88,19 @@ function reportProgress(message) {
       message,
     });
   } catch (error) {
-    // Popup may not currently exist.
+    // Popup/background receiver may not currently exist.
   }
+}
+
+/* ============================================================
+ * ASYNC HELPERS
+ * ============================================================
+ */
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 /* ============================================================
@@ -70,10 +109,12 @@ function reportProgress(message) {
  */
 
 /**
- * Normalizes whitespace in extracted text.
+ * Normalizes extracted text.
  */
 function cleanText(text) {
-  if (!text) return "";
+  if (!text) {
+    return "";
+  }
 
   return String(text)
     .replace(/\u200B/g, "")
@@ -83,10 +124,12 @@ function cleanText(text) {
 }
 
 /**
- * Returns text from an element.
+ * Returns normalized text from an element.
  */
 function getElementText(element) {
-  if (!element) return "";
+  if (!element) {
+    return "";
+  }
 
   return cleanText(element.textContent || "");
 }
@@ -97,45 +140,786 @@ function getElementText(element) {
 function isExcludedText(text) {
   const normalized = cleanText(text).toLowerCase();
 
-  if (!normalized) return true;
+  if (!normalized) {
+    return true;
+  }
 
-  const excluded = ["show all", "see more", "more", "see less", "show less"];
+  const excluded = new Set([
+    "show all",
+    "see more",
+    "more",
+    "see less",
+    "show less",
+  ]);
 
-  return excluded.some((phrase) => normalized === phrase);
+  return excluded.has(normalized);
+}
+
+/**
+ * Removes duplicate strings while preserving order.
+ */
+function uniqueStrings(values) {
+  return Array.from(new Set(values.filter(Boolean)));
 }
 
 /* ============================================================
- * GENERIC SECTION HELPERS
+ * SCROLL HELPERS
  * ============================================================
  */
 
 /**
- * Finds a LinkedIn section using data-testid.
+ * Determines whether a DOM element can scroll vertically.
  */
-function findSection(testIdSubstring) {
-  log("Looking for section:", testIdSubstring);
+function isScrollableElement(element) {
+  if (!element) {
+    return false;
+  }
 
-  const selector = `[data-testid*="${testIdSubstring}"]`;
+  let style;
 
-  log("Section selector:", selector);
+  try {
+    style = window.getComputedStyle(element);
+  } catch (error) {
+    return false;
+  }
 
-  const section = document.querySelector(selector);
+  const overflowY = style.overflowY;
 
-  if (!section) {
-    logWarn("Section NOT FOUND:", testIdSubstring);
+  const allowsScrolling =
+    overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay";
 
+  const hasScrollableContent = element.scrollHeight > element.clientHeight + 50;
+
+  return allowsScrolling && hasScrollableContent;
+}
+
+/**
+ * Returns the normal browser scroll element.
+ */
+function getDocumentScrollElement() {
+  return document.scrollingElement || document.documentElement || document.body;
+}
+
+/**
+ * Tests whether a container represents normal document scrolling.
+ */
+function isDocumentScrollContainer(container) {
+  return (
+    container === document.scrollingElement ||
+    container === document.documentElement ||
+    container === document.body
+  );
+}
+
+/**
+ * Returns current vertical position.
+ */
+function getScrollTop(container) {
+  if (!container) {
+    return 0;
+  }
+
+  if (isDocumentScrollContainer(container)) {
+    return (
+      window.scrollY ||
+      document.documentElement?.scrollTop ||
+      document.body?.scrollTop ||
+      0
+    );
+  }
+
+  return container.scrollTop || 0;
+}
+
+/**
+ * Returns visible height.
+ */
+function getClientHeight(container) {
+  if (!container) {
+    return window.innerHeight;
+  }
+
+  if (isDocumentScrollContainer(container)) {
+    return window.innerHeight || document.documentElement.clientHeight || 0;
+  }
+
+  return container.clientHeight;
+}
+
+/**
+ * Returns total scrollable height.
+ */
+function getScrollHeight(container) {
+  if (!container) {
+    return 0;
+  }
+
+  if (isDocumentScrollContainer(container)) {
+    return Math.max(
+      document.body?.scrollHeight || 0,
+      document.documentElement?.scrollHeight || 0,
+      document.body?.offsetHeight || 0,
+      document.documentElement?.offsetHeight || 0,
+      document.body?.clientHeight || 0,
+      document.documentElement?.clientHeight || 0
+    );
+  }
+
+  return container.scrollHeight;
+}
+
+/**
+ * Directly sets vertical scrolling.
+ *
+ * Multiple approaches are deliberately used because LinkedIn's
+ * layout can vary between versions.
+ */
+function setScrollTop(container, value) {
+  if (!container) {
+    return;
+  }
+
+  const target = Math.max(0, Number(value) || 0);
+
+  if (isDocumentScrollContainer(container)) {
+    try {
+      window.scrollTo({
+        top: target,
+        left: 0,
+        behavior: "auto",
+      });
+    } catch (error) {
+      try {
+        window.scrollTo(0, target);
+      } catch (fallbackError) {
+        // Ignore.
+      }
+    }
+
+    if (document.documentElement) {
+      document.documentElement.scrollTop = target;
+    }
+
+    if (document.body) {
+      document.body.scrollTop = target;
+    }
+
+    return;
+  }
+
+  try {
+    container.scrollTop = target;
+  } catch (error) {
+    // Continue with scrollTo fallback.
+  }
+
+  try {
+    if (typeof container.scrollTo === "function") {
+      container.scrollTo({
+        top: target,
+        left: 0,
+        behavior: "auto",
+      });
+    }
+  } catch (error) {
+    // Ignore.
+  }
+}
+
+/**
+ * Dispatches scroll events as an additional hint to frameworks
+ * watching scroll activity.
+ */
+function dispatchScrollEvents(container) {
+  try {
+    if (container) {
+      container.dispatchEvent(
+        new Event("scroll", {
+          bubbles: true,
+        })
+      );
+    }
+  } catch (error) {
+    // Ignore.
+  }
+
+  try {
+    window.dispatchEvent(new Event("scroll"));
+  } catch (error) {
+    // Ignore.
+  }
+}
+
+/* ============================================================
+ * SCROLL CONTAINER DISCOVERY
+ * ============================================================
+ */
+
+/**
+ * Finds the element actually responsible for vertical scrolling.
+ */
+function findScrollContainer() {
+  log("========================================");
+
+  log("SEARCHING FOR SCROLL CONTAINER");
+
+  log("========================================");
+
+  const normalScrollElement = getDocumentScrollElement();
+
+  if (normalScrollElement) {
+    const documentDistance =
+      getScrollHeight(normalScrollElement) -
+      getClientHeight(normalScrollElement);
+
+    log("Document scroll candidate:", {
+      element: normalScrollElement,
+      scrollHeight: getScrollHeight(normalScrollElement),
+      clientHeight: getClientHeight(normalScrollElement),
+      distance: documentDistance,
+    });
+
+    if (documentDistance > 100) {
+      log("Using normal document scrolling.");
+
+      return normalScrollElement;
+    }
+  }
+
+  /**
+   * Common structural containers.
+   */
+  const likelySelectors = [
+    "main",
+    '[role="main"]',
+    "#main",
+    ".scaffold-layout",
+    ".scaffold-layout__main",
+    ".application-outlet",
+    "#voyager-feed",
+    "body > div",
+  ];
+
+  let bestCandidate = null;
+  let bestDistance = 0;
+
+  for (const selector of likelySelectors) {
+    let elements = [];
+
+    try {
+      elements = Array.from(document.querySelectorAll(selector));
+    } catch (error) {
+      continue;
+    }
+
+    for (const element of elements) {
+      if (!isScrollableElement(element)) {
+        continue;
+      }
+
+      const distance = element.scrollHeight - element.clientHeight;
+
+      log("Scrollable candidate:", selector, {
+        element,
+        scrollHeight: element.scrollHeight,
+        clientHeight: element.clientHeight,
+        distance,
+      });
+
+      if (distance > bestDistance) {
+        bestDistance = distance;
+
+        bestCandidate = element;
+      }
+    }
+  }
+
+  if (bestCandidate) {
+    log("Selected likely scroll container:", bestCandidate);
+
+    log("Scrollable distance:", bestDistance);
+
+    return bestCandidate;
+  }
+
+  /**
+   * Last resort:
+   * inspect every element and select the one with the largest
+   * vertical scrollable distance.
+   */
+  log("No obvious container found. Scanning DOM...");
+
+  let allElements = [];
+
+  try {
+    allElements = Array.from(document.querySelectorAll("*"));
+  } catch (error) {
+    allElements = [];
+  }
+
+  for (const element of allElements) {
+    if (!isScrollableElement(element)) {
+      continue;
+    }
+
+    const distance = element.scrollHeight - element.clientHeight;
+
+    if (distance > bestDistance) {
+      bestDistance = distance;
+
+      bestCandidate = element;
+    }
+  }
+
+  if (bestCandidate) {
+    log("Selected largest scrollable DOM element:", bestCandidate);
+
+    log("Scrollable distance:", bestDistance);
+
+    return bestCandidate;
+  }
+
+  logWarn("No nested scrolling element found.");
+
+  logWarn("Falling back to document scrolling.");
+
+  return normalScrollElement;
+}
+
+/* ============================================================
+ * SCROLL INTO VIEW FALLBACK
+ * ============================================================
+ */
+
+/**
+ * Attempts to move further down the DOM using scrollIntoView.
+ *
+ * This helps when direct scrollTop changes are ignored.
+ */
+async function scrollIntoViewFallback(currentTop) {
+  logWarn("Direct scrolling did not move. Trying scrollIntoView fallback.");
+
+  const selectors = [
+    "main section",
+    '[role="main"] section',
+    "main > div",
+    '[role="main"] > div',
+    "section",
+  ];
+
+  for (const selector of selectors) {
+    let candidates = [];
+
+    try {
+      candidates = Array.from(document.querySelectorAll(selector));
+    } catch (error) {
+      continue;
+    }
+
+    for (const candidate of candidates) {
+      let rect;
+
+      try {
+        rect = candidate.getBoundingClientRect();
+      } catch (error) {
+        continue;
+      }
+
+      /**
+       * Find something below the current viewport.
+       */
+      if (rect.top > window.innerHeight * 0.8) {
+        try {
+          candidate.scrollIntoView({
+            behavior: "auto",
+            block: "center",
+            inline: "nearest",
+          });
+
+          log("scrollIntoView fallback used on:", candidate);
+
+          await sleep(CONFIG.scrollDelayMs);
+
+          return true;
+        } catch (error) {
+          // Keep trying.
+        }
+      }
+    }
+  }
+
+  logWarn("scrollIntoView fallback found no suitable target.");
+
+  return false;
+}
+
+/* ============================================================
+ * FULL PROFILE SCROLL
+ * ============================================================
+ */
+
+/**
+ * Scrolls from top to bottom and waits for LinkedIn to lazy-load
+ * content as new sections enter the viewport.
+ */
+async function scrollPageFromTopToBottom() {
+  log("========================================");
+
+  log("FULL PAGE SCROLL START");
+
+  log("========================================");
+
+  const container = findScrollContainer();
+
+  if (!container) {
+    logError("Unable to identify a scroll container.");
+
+    reportProgress("❌ Could not find the LinkedIn scroll container.");
+
+    return;
+  }
+
+  log("Selected scroll container:", container);
+
+  log("Starting scrollTop:", getScrollTop(container));
+
+  log("Starting scrollHeight:", getScrollHeight(container));
+
+  log("Visible height:", getClientHeight(container));
+
+  reportProgress("⬆️ Returning to the top of the profile...");
+
+  /**
+   * Move to top.
+   */
+  setScrollTop(container, 0);
+
+  dispatchScrollEvents(container);
+
+  await sleep(CONFIG.initialTopWaitMs);
+
+  /**
+   * React/LinkedIn occasionally restores a previous position,
+   * so force the top a second time.
+   */
+  setScrollTop(container, 0);
+
+  dispatchScrollEvents(container);
+
+  await sleep(350);
+
+  log("Position after moving to top:", getScrollTop(container));
+
+  let previousHeight = getScrollHeight(container);
+
+  let stableRounds = 0;
+
+  let previousTop = getScrollTop(container);
+
+  reportProgress("↳ Scrolling through the entire profile...");
+
+  for (let round = 1; round <= CONFIG.maxScrollRounds; round++) {
+    const currentTop = getScrollTop(container);
+
+    const currentHeight = getScrollHeight(container);
+
+    const clientHeight = getClientHeight(container);
+
+    const maximumTop = Math.max(0, currentHeight - clientHeight);
+
+    const nextTop = Math.min(maximumTop, currentTop + CONFIG.scrollStep);
+
+    log(`Scroll round ${round}:`, {
+      currentTop,
+      nextTop,
+      maximumTop,
+      clientHeight,
+      scrollHeight: currentHeight,
+    });
+
+    setScrollTop(container, nextTop);
+
+    dispatchScrollEvents(container);
+
+    await sleep(CONFIG.scrollDelayMs);
+
+    let newTop = getScrollTop(container);
+
+    let newHeight = getScrollHeight(container);
+
+    let newClientHeight = getClientHeight(container);
+
+    let atBottom =
+      newTop + newClientHeight >= newHeight - CONFIG.bottomTolerancePx;
+
+    const heightGrew = newHeight > previousHeight;
+
+    const moved = Math.abs(newTop - currentTop) > 2;
+
+    log(`After scroll round ${round}:`, {
+      scrollTop: newTop,
+      scrollHeight: newHeight,
+      clientHeight: newClientHeight,
+      moved,
+      atBottom,
+      heightGrew,
+    });
+
+    /**
+     * Content appeared while scrolling.
+     */
+    if (heightGrew) {
+      log(`Document/container grew: ${previousHeight} -> ${newHeight}`);
+
+      previousHeight = newHeight;
+
+      stableRounds = 0;
+    }
+
+    /**
+     * Direct scrolling failed.
+     */
+    if (!moved && !atBottom) {
+      await scrollIntoViewFallback(currentTop);
+
+      dispatchScrollEvents(container);
+
+      await sleep(CONFIG.scrollDelayMs);
+
+      newTop = getScrollTop(container);
+
+      newHeight = getScrollHeight(container);
+
+      newClientHeight = getClientHeight(container);
+
+      atBottom =
+        newTop + newClientHeight >= newHeight - CONFIG.bottomTolerancePx;
+
+      log("After scrollIntoView fallback:", {
+        scrollTop: newTop,
+        scrollHeight: newHeight,
+        atBottom,
+      });
+    }
+
+    /**
+     * If we're at the bottom, wait longer because LinkedIn may
+     * append another lazy-loaded section.
+     */
+    if (atBottom) {
+      reportProgress("⏳ Waiting for additional profile content...");
+
+      await sleep(CONFIG.bottomWaitMs);
+
+      const heightAfterWait = getScrollHeight(container);
+
+      const topAfterWait = getScrollTop(container);
+
+      if (heightAfterWait > previousHeight) {
+        log(
+          `Additional content loaded: ${previousHeight} -> ${heightAfterWait}`
+        );
+
+        previousHeight = heightAfterWait;
+
+        stableRounds = 0;
+
+        continue;
+      }
+
+      stableRounds += 1;
+
+      log(`Stable bottom round ${stableRounds}/${CONFIG.stableBottomRounds}`);
+
+      if (stableRounds >= CONFIG.stableBottomRounds) {
+        log("Bottom remained stable. Profile loading complete.");
+
+        break;
+      }
+
+      /**
+       * Repeat setting to bottom to help trigger observers.
+       */
+      setScrollTop(
+        container,
+        Math.max(0, heightAfterWait - getClientHeight(container))
+      );
+
+      dispatchScrollEvents(container);
+
+      previousTop = topAfterWait;
+    } else {
+      stableRounds = 0;
+    }
+
+    previousTop = newTop;
+  }
+
+  /**
+   * Force final absolute-bottom position.
+   */
+  const finalHeight = getScrollHeight(container);
+
+  const finalClientHeight = getClientHeight(container);
+
+  const finalTarget = Math.max(0, finalHeight - finalClientHeight);
+
+  setScrollTop(container, finalTarget);
+
+  dispatchScrollEvents(container);
+
+  await sleep(CONFIG.finalWaitMs);
+
+  log("Final scroll information:", {
+    scrollTop: getScrollTop(container),
+    scrollHeight: getScrollHeight(container),
+    clientHeight: getClientHeight(container),
+  });
+
+  reportProgress("✓ Finished loading the complete profile.");
+
+  log("========================================");
+
+  log("FULL PAGE SCROLL COMPLETE");
+
+  log("========================================");
+}
+
+/* ============================================================
+ * GENERIC DOM HELPERS
+ * ============================================================
+ */
+
+/**
+ * Returns first matching element from several selectors.
+ */
+function findFirst(selectors, root = document) {
+  if (!root) {
     return null;
   }
 
-  log("Section FOUND:", testIdSubstring);
+  for (const selector of selectors) {
+    let element = null;
 
-  log("Actual data-testid:", section.getAttribute("data-testid"));
+    try {
+      element = root.querySelector(selector);
+    } catch (error) {
+      continue;
+    }
 
-  log("Container data-testid:", section.getAttribute("data-testid"));
+    if (element) {
+      return element;
+    }
+  }
 
-  log("Section element:", section);
+  return null;
+}
 
-  return section;
+/**
+ * Finds a section using several defensive selectors.
+ */
+function findSectionBySelectors(selectors, label) {
+  for (const selector of selectors) {
+    let section = null;
+
+    try {
+      section = document.querySelector(selector);
+    } catch (error) {
+      continue;
+    }
+
+    if (section) {
+      log(`${label} section found using:`, selector);
+
+      log(`${label} data-testid:`, section.getAttribute("data-testid"));
+
+      return section;
+    }
+  }
+
+  logWarn(`${label} section not found.`);
+
+  return null;
+}
+
+/* ============================================================
+ * EXPERIENCE SECTION
+ * ============================================================
+ */
+
+function findExperienceSection() {
+  return findSectionBySelectors(
+    [
+      '[data-testid*="profile_ExperienceTopLevelSection"]',
+
+      '[data-testid*="ExperienceTopLevelSection"]',
+
+      'section[data-testid*="Experience"]',
+    ],
+    "Experience"
+  );
+}
+
+/* ============================================================
+ * EDUCATION SECTION
+ * ============================================================
+ */
+
+function findEducationSection() {
+  return findSectionBySelectors(
+    [
+      '[data-testid*="profile_EducationTopLevelSection"]',
+
+      '[data-testid*="EducationTopLevelSection"]',
+
+      'section[data-testid*="Education"]',
+    ],
+    "Education"
+  );
+}
+
+/* ============================================================
+ * COLLECTION ITEMS
+ * ============================================================
+ */
+
+/**
+ * Finds all collection items inside a section.
+ *
+ * No item limit is applied.
+ */
+function getCollectionItems(container) {
+  if (!container) {
+    return [];
+  }
+
+  const selectors = [
+    '[componentkey*="entity-collection-item"]',
+
+    'div[componentkey*="entity-collection-item"]',
+
+    'li[componentkey*="entity-collection-item"]',
+  ];
+
+  for (const selector of selectors) {
+    let items = [];
+
+    try {
+      items = Array.from(container.querySelectorAll(selector));
+    } catch (error) {
+      continue;
+    }
+
+    if (items.length > 0) {
+      log(`Found ${items.length} collection items using:`, selector);
+
+      return items;
+    }
+  }
+
+  logWarn("No entity collection items found in section.");
+
+  return [];
 }
 
 /* ============================================================
@@ -144,518 +928,126 @@ function findSection(testIdSubstring) {
  */
 
 /**
- * Extracts text paragraphs from an Experience or Education item.
+ * Extracts all useful paragraph text from an Experience
+ * or Education collection item.
  */
 function extractItemParagraphs(item) {
   if (!item) {
-    logWarn("extractItemParagraphs() received empty item");
-
     return [];
   }
 
-  const paragraphs = Array.from(item.querySelectorAll("p"));
-
-  log("Found paragraphs in item:", paragraphs.length);
-
-  const results = [];
-
-  for (const paragraph of paragraphs) {
-    const text = getElementText(paragraph);
-
-    log("Paragraph text:", text);
-
-    if (!text || isExcludedText(text)) {
-      log("Skipping paragraph:", text);
-
-      continue;
-    }
-
-    if (!results.includes(text)) {
-      results.push(text);
-    }
-  }
-
-  log("Extracted item paragraphs:", results);
-
-  return results;
-}
-
-/* ============================================================
- * GENERIC SECTION PROCESSOR
- * ============================================================
- */
-
-/**
- * Extracts collection items from a LinkedIn section.
- */
-function processSection(testIdSubstring, maxItems = 4) {
-  log("========================================");
-  log("Processing section:", testIdSubstring);
-  log("Max items:", maxItems);
-
-  const container = findSection(testIdSubstring);
-
-  if (!container) {
-    logWarn("Cannot process section because container was not found.");
-
-    return [];
-  }
-
-  log("Container HTML preview:", container.outerHTML.substring(0, 2000));
-
-  const itemSelector = '[componentkey*="entity-collection-item"]';
-
-  const items = container.querySelectorAll(itemSelector);
-
-  log("Item selector:", itemSelector);
-
-  log("Number of collection items found:", items.length);
-
-  if (items.length === 0) {
-    logWarn("NO collection items found for:", testIdSubstring);
-
-    const allComponentKeys = Array.from(
-      container.querySelectorAll("[componentkey]")
-    )
-      .map((el) => el.getAttribute("componentkey"))
-      .filter(Boolean);
-
-    log("All componentkey values inside section:", allComponentKeys);
-
-    return [];
-  }
-
-  const results = [];
-
-  Array.from(items)
-    .slice(0, maxItems)
-    .forEach((item, index) => {
-      log("----------------------------------------");
-
-      log(`Processing item ${index + 1}/${Math.min(items.length, maxItems)}`);
-
-      log("Item componentkey:", item.getAttribute("componentkey"));
-
-      const paragraphs = extractItemParagraphs(item);
-
-      log(`Item ${index + 1} extracted paragraphs:`, paragraphs);
-
-      if (paragraphs.length > 0) {
-        results.push(paragraphs);
-      } else {
-        logWarn(`Item ${index + 1} produced no text.`);
-      }
-    });
-
-  log("----------------------------------------");
-
-  log("FINAL SECTION RESULT:", testIdSubstring);
-
-  log(results);
-
-  log("========================================");
-
-  return results;
-}
-
-/* ============================================================
- * EXPERIENCE
- * ============================================================
- */
-
-/**
- * Processes the Experience section.
- */
-function processExperienceSection() {
-  log("Starting Experience extraction...");
-
-  reportProgress("💼 Reading Experience...");
-
-  const result = processSection("profile_ExperienceTopLevelSection", 4);
-
-  log("Experience extraction result:", result);
-
-  reportProgress(
-    `✓ Experience extraction complete (${result.length} ${
-      result.length === 1 ? "entry" : "entries"
-    }).`
-  );
-
-  return result;
-}
-
-/* ============================================================
- * EDUCATION
- * ============================================================
- */
-
-/**
- * Finds the actual Education section.
- *
- * IMPORTANT:
- * The lazy-load anchor is NOT considered proof that an
- * Education section exists.
- */
-function findEducationSection() {
-  const selectors = [
-    '[data-testid*="profile_EducationTopLevelSection"]',
-    '[data-testid*="EducationTopLevelSection"]',
-  ];
-
-  for (const selector of selectors) {
-    log("Trying Education section selector:", selector);
-
-    const element = document.querySelector(selector);
-
-    if (element) {
-      log("Education section FOUND:", selector);
-
-      log("Education actual data-testid:", element.getAttribute("data-testid"));
-
-      return element;
-    }
-  }
-
-  log("Education section not currently in DOM.");
-
-  return null;
-}
-
-/**
- * Finds LinkedIn's Education lazy-load anchor.
- *
- * IMPORTANT:
- * Finding this anchor does NOT prove that the profile
- * actually has Education.
- */
-function findEducationAnchor() {
-  log("Looking for Education lazy-load anchor...");
-
-  const selectors = [
-    '[componentkey*="profile_education_top_anchor"]',
-    '[componentkey*="profile_top_card_education_lazy_anchor"]',
-  ];
-
-  for (const selector of selectors) {
-    log("Trying Education anchor selector:", selector);
-
-    const anchor = document.querySelector(selector);
-
-    if (!anchor) {
-      log("Education anchor not found:", selector);
-
-      continue;
-    }
-
-    log("Education lazy-load anchor FOUND:", selector);
-
-    log("Education anchor componentkey:", anchor.getAttribute("componentkey"));
-
-    log("Education anchor element:", anchor);
-
-    return anchor;
-  }
-
-  log("No Education lazy-load anchor found.");
-
-  return null;
-}
-
-/**
- * Waits for Education section to appear.
- *
- * This does NOT scroll repeatedly.
- */
-function waitForEducationSection(timeout = 2500, interval = 100) {
-  log(`Waiting for Education section... ${timeout} ms`);
-
-  reportProgress("⏳ Waiting for LinkedIn to load Education...");
-
-  return new Promise((resolve) => {
-    const start = Date.now();
-
-    const check = () => {
-      const section = findEducationSection();
-
-      if (section) {
-        log("Education section appeared!");
-
-        reportProgress("✓ Education section loaded.");
-
-        resolve(section);
-
-        return;
-      }
-
-      if (Date.now() - start >= timeout) {
-        logWarn("Education section did not appear within timeout.");
-
-        resolve(null);
-
-        return;
-      }
-
-      setTimeout(check, interval);
-    };
-
-    check();
-  });
-}
-
-/**
- * Loads Education using LinkedIn's lazy-load anchor.
- *
- * IMPORTANT:
- *
- * There is ONLY ONE lazy-load attempt.
- *
- * If:
- *
- * 1. Education is already loaded -> return it.
- *
- * 2. No Education anchor exists -> assume no Education.
- *
- * 3. Anchor exists -> scroll once and wait once.
- *
- * 4. Education still does not appear -> STOP.
- *
- * This prevents:
- *
- * attempt 1
- * attempt 2
- * attempt 3
- * ...
- * attempt 8
- *
- * on profiles that don't have Education.
- */
-async function loadEducationSection() {
-  log("========================================");
-  log("STARTING EDUCATION LOAD");
-  log("========================================");
-
-  reportProgress("🎓 Checking for an Education section...");
-
-  // ----------------------------------------------------------
-  // STEP 1
-  // Check whether Education already exists.
-  // ----------------------------------------------------------
-
-  let section = findEducationSection();
-
-  if (section) {
-    log("Education already exists. No scrolling required.");
-
-    reportProgress("✓ Education section already loaded.");
-
-    return section;
-  }
-
-  // ----------------------------------------------------------
-  // STEP 2
-  // Find lazy-load anchor.
-  // ----------------------------------------------------------
-
-  reportProgress("🔎 Looking for Education lazy-load anchor...");
-
-  const anchor = findEducationAnchor();
-
-  if (!anchor) {
-    log("No Education section and no Education lazy-load anchor.");
-
-    log("Assuming this profile does not have Education.");
-
-    reportProgress("ℹ️ No Education section detected.");
-
-    return null;
-  }
-
-  reportProgress("✓ Education lazy-load anchor found.");
-
-  // ----------------------------------------------------------
-  // STEP 3
-  // Scroll anchor ONCE.
-  // ----------------------------------------------------------
-
-  reportProgress("↳ Scrolling to the Education area...");
+  let paragraphs = [];
 
   try {
-    anchor.scrollIntoView({
-      behavior: "auto",
-      block: "center",
-      inline: "nearest",
-    });
-
-    log("scrollIntoView() called successfully.");
-
-    reportProgress("✓ Education area reached.");
+    paragraphs = Array.from(item.querySelectorAll("p"));
   } catch (error) {
-    logError("Failed to scroll Education anchor:", error);
-
-    reportProgress("❌ Could not scroll to Education.");
-
-    return null;
+    return [];
   }
 
-  // ----------------------------------------------------------
-  // STEP 4
-  // Wait ONCE.
-  // ----------------------------------------------------------
+  const texts = paragraphs
+    .map((paragraph) => getElementText(paragraph))
+    .filter((text) => text && !isExcludedText(text));
 
-  section = await waitForEducationSection(2500, 100);
-
-  // ----------------------------------------------------------
-  // STEP 5
-  // Stop if Education did not appear.
-  // ----------------------------------------------------------
-
-  if (!section) {
-    logWarn(
-      "Education section did not load after the single lazy-load attempt."
-    );
-
-    logWarn("This profile likely does not have an Education section.");
-
-    reportProgress("ℹ️ No Education section found — continuing without it.");
-
-    return null;
-  }
-
-  reportProgress("✓ Education successfully loaded.");
-
-  return section;
+  return uniqueStrings(texts);
 }
 
 /**
- * Processes the Education section.
- *
- * Returns [] when the profile does not have Education.
+ * Generic processor for every collection item in a section.
  */
-async function processEducationSection() {
-  log("========================================");
-  log("STARTING EDUCATION EXTRACTION");
-  log("========================================");
-
-  reportProgress("🎓 Reading Education...");
-
-  const container = await loadEducationSection();
-
-  // ----------------------------------------------------------
-  // No Education section.
-  // ----------------------------------------------------------
-
+function processAllItems(container, label) {
   if (!container) {
-    log("Education section unavailable.");
-
-    log("Returning empty educationDetails without further retries.");
-
-    reportProgress("ℹ️ Education not available — continuing without it.");
-
     return [];
   }
 
-  // ----------------------------------------------------------
-  // Find Education items.
-  // ----------------------------------------------------------
-
-  const itemSelectors = [
-    '[componentkey*="entity-collection-item"]',
-    'div[componentkey*="entity-collection-item"]',
-  ];
-
-  let items = [];
-
-  for (const selector of itemSelectors) {
-    const found = Array.from(container.querySelectorAll(selector));
-
-    if (found.length > 0) {
-      items = found;
-
-      log(`Found ${items.length} Education items using selector:`, selector);
-
-      break;
-    }
-  }
-
-  // ----------------------------------------------------------
-  // No Education items.
-  // ----------------------------------------------------------
+  const items = getCollectionItems(container);
 
   if (items.length === 0) {
-    logWarn("Education section exists, but no collection items were found.");
-
-    reportProgress("ℹ️ Education section exists, but no entries were found.");
-
-    const componentKeys = Array.from(
-      container.querySelectorAll("[componentkey]")
-    )
-      .map((element) => element.getAttribute("componentkey"))
-      .filter(Boolean);
-
-    log("Education componentkeys:", componentKeys);
-
-    const paragraphs = Array.from(container.querySelectorAll("p"))
-      .map((p) => getElementText(p))
-      .filter(Boolean);
-
-    log("Education paragraph texts:", paragraphs);
+    logWarn(`${label} exists, but no collection items were found.`);
 
     return [];
   }
-
-  // ----------------------------------------------------------
-  // Report count.
-  // ----------------------------------------------------------
-
-  reportProgress(
-    `✓ Found ${items.length} Education ${
-      items.length === 1 ? "entry" : "entries"
-    }.`
-  );
-
-  // ----------------------------------------------------------
-  // Extract Education items.
-  // ----------------------------------------------------------
 
   const results = [];
 
-  items.slice(0, 4).forEach((item, index) => {
-    log("----------------------------------------");
-
-    log(`Processing Education item ${index + 1}/${Math.min(items.length, 4)}`);
-
-    log("Education item componentkey:", item.getAttribute("componentkey"));
-
+  items.forEach((item, index) => {
     const paragraphs = extractItemParagraphs(item);
 
-    log(`Education item ${index + 1} paragraphs:`, paragraphs);
+    log(`${label} item ${index + 1}:`, paragraphs);
 
     if (paragraphs.length > 0) {
       results.push(paragraphs);
-
-      reportProgress(`✓ Education entry ${index + 1} extracted.`);
-    } else {
-      logWarn(`Education item ${index + 1} produced no text.`);
     }
   });
 
-  // ----------------------------------------------------------
-  // Final result.
-  // ----------------------------------------------------------
+  log(`FINAL ${label.toUpperCase()} RESULT:`, results);
 
-  log("----------------------------------------");
+  return results;
+}
 
-  log("FINAL EDUCATION RESULT:", results);
+/* ============================================================
+ * EXPERIENCE EXTRACTION
+ * ============================================================
+ */
 
-  log("Education items extracted:", results.length);
+function processExperienceSection() {
+  log("========================================");
+
+  log("STARTING EXPERIENCE EXTRACTION");
+
+  log("========================================");
+
+  reportProgress("💼 Reading all Experience entries...");
+
+  const container = findExperienceSection();
+
+  if (!container) {
+    reportProgress("ℹ️ No Experience section detected.");
+
+    return [];
+  }
+
+  const results = processAllItems(container, "Experience");
+
+  reportProgress(
+    `✓ Experience extraction complete (${results.length} ${
+      results.length === 1 ? "entry" : "entries"
+    }).`
+  );
+
+  return results;
+}
+
+/* ============================================================
+ * EDUCATION EXTRACTION
+ * ============================================================
+ */
+
+function processEducationSection() {
+  log("========================================");
+
+  log("STARTING EDUCATION EXTRACTION");
+
+  log("========================================");
+
+  reportProgress("🎓 Reading all Education entries...");
+
+  const container = findEducationSection();
+
+  if (!container) {
+    log("No Education section available.");
+
+    reportProgress("ℹ️ No Education section detected.");
+
+    return [];
+  }
+
+  const results = processAllItems(container, "Education");
 
   reportProgress(
     `✓ Education extraction complete (${results.length} ${
       results.length === 1 ? "entry" : "entries"
     }).`
   );
-
-  log("========================================");
 
   return results;
 }
@@ -665,9 +1057,6 @@ async function processEducationSection() {
  * ============================================================
  */
 
-/**
- * Attempts to extract the profile name.
- */
 function getProfileName() {
   log("Starting profile name extraction...");
 
@@ -675,30 +1064,37 @@ function getProfileName() {
 
   const selectors = [
     'a[href*="/in/"] h1',
-    'a[href*="/in/"] h2',
+
     "main h1",
-    "main h2",
+
+    '[role="main"] h1',
+
     '[data-testid*="profile"] h1',
+
+    'a[href*="/in/"] h2',
+
+    "main h2",
+
     '[data-testid*="profile"] h2',
   ];
 
   for (const selector of selectors) {
-    log("Trying name selector:", selector);
+    let element = null;
 
-    const element = document.querySelector(selector);
+    try {
+      element = document.querySelector(selector);
+    } catch (error) {
+      continue;
+    }
 
     if (!element) {
-      log("No element found for selector:", selector);
-
       continue;
     }
 
     const text = getElementText(element);
 
-    log("Name candidate:", text);
-
     if (text) {
-      log("Profile name FOUND:", text);
+      log("Profile name found:", text);
 
       reportProgress(`✓ Name found: ${text}`);
 
@@ -706,7 +1102,7 @@ function getProfileName() {
     }
   }
 
-  logWarn("Profile name NOT FOUND");
+  logWarn("Profile name not found.");
 
   reportProgress("❌ Profile name not found.");
 
@@ -718,9 +1114,6 @@ function getProfileName() {
  * ============================================================
  */
 
-/**
- * Attempts to extract profile picture URL.
- */
 function getProfilePictureUrl() {
   log("Starting profile picture extraction...");
 
@@ -728,29 +1121,32 @@ function getProfilePictureUrl() {
 
   const selectors = [
     'div[aria-label="Profile photo"] img[src*="licdn.com"]',
+
     'img[alt*="profile" i][src*="licdn.com"]',
+
     'img[alt*="photo" i][src*="licdn.com"]',
+
     'img[src*="media.licdn.com"]',
   ];
 
   for (const selector of selectors) {
-    log("Trying profile picture selector:", selector);
+    let element = null;
 
-    const element = document.querySelector(selector);
+    try {
+      element = document.querySelector(selector);
+    } catch (error) {
+      continue;
+    }
 
     if (!element) {
-      log("No profile image found for selector:", selector);
-
       continue;
     }
 
     const src =
       element.currentSrc || element.src || element.getAttribute("src");
 
-    log("Profile picture candidate:", src);
-
     if (src) {
-      log("Profile picture FOUND");
+      log("Profile picture found:", src);
 
       reportProgress("✓ Profile picture found.");
 
@@ -758,7 +1154,7 @@ function getProfilePictureUrl() {
     }
   }
 
-  logWarn("Profile picture NOT FOUND");
+  logWarn("Profile picture not found.");
 
   reportProgress("ℹ️ Profile picture not found.");
 
@@ -770,47 +1166,48 @@ function getProfilePictureUrl() {
  * ============================================================
  */
 
-/**
- * Extracts About / description text.
- */
 function getProfileDescription() {
   log("Starting profile description extraction...");
 
   reportProgress("📝 Reading About section...");
 
-  const candidates = [
+  const selectors = [
     'section[data-testid*="About"] span[data-testid="expandable-text-box"]',
+
+    'section[data-testid*="About"] [data-testid="expandable-text-box"]',
+
     'span[data-testid="expandable-text-box"]',
+
     '[data-testid="expandable-text-box"]',
   ];
 
-  for (const selector of candidates) {
-    log("Trying description selector:", selector);
+  for (const selector of selectors) {
+    let element = null;
 
-    const element = document.querySelector(selector);
-
-    if (!element) {
-      log("No description element found for selector:", selector);
-
+    try {
+      element = document.querySelector(selector);
+    } catch (error) {
       continue;
     }
 
-    log("Description element FOUND:", element);
+    if (!element) {
+      continue;
+    }
 
     const clone = element.cloneNode(true);
 
-    clone.querySelectorAll("button").forEach((button) => {
-      log("Removing button from description clone:", button);
-
-      button.remove();
-    });
+    try {
+      clone.querySelectorAll("button").forEach((button) => {
+        button.remove();
+      });
+    } catch (error) {
+      // Ignore.
+    }
 
     const text = getElementText(clone);
 
-    log("Description candidate:", text);
-
     if (text) {
-      log("Profile description FOUND");
+      log("Profile description found.");
 
       reportProgress("✓ About section found.");
 
@@ -818,7 +1215,7 @@ function getProfileDescription() {
     }
   }
 
-  logWarn("Profile description NOT FOUND");
+  logWarn("Profile description not found.");
 
   reportProgress("ℹ️ About section not found.");
 
@@ -831,28 +1228,24 @@ function getProfileDescription() {
  */
 
 /**
- * Extracts a structured Experience item.
+ * Converts one Experience collection item into a structured object.
+ *
+ * This retains the same basic interpretation as the original script:
+ *
+ * paragraph 0 -> title
+ * paragraph 1 -> company
+ * paragraph 2 -> dates
+ * paragraph 3 -> location
+ * paragraph 4+ -> description / skills
  */
 function extractExperienceItem(item) {
   if (!item) {
-    logWarn("extractExperienceItem() received empty item");
-
     return null;
   }
 
-  log("Extracting structured experience item...");
-
-  log("Experience item:", item);
-
-  const paragraphs = Array.from(item.querySelectorAll("p"))
-    .map((p) => getElementText(p))
-    .filter((text) => text && !isExcludedText(text));
-
-  log("Structured experience paragraphs:", paragraphs);
+  const paragraphs = extractItemParagraphs(item);
 
   if (paragraphs.length === 0) {
-    logWarn("Structured experience item has no paragraphs");
-
     return null;
   }
 
@@ -861,37 +1254,20 @@ function extractExperienceItem(item) {
 
     company: paragraphs[1] || null,
 
-    dates: null,
+    dates: paragraphs[2] || null,
 
-    location: null,
+    location: paragraphs[3] || null,
 
     description: null,
 
     skills: [],
   };
 
-  /**
-   * LinkedIn experience entries generally follow:
-   *
-   * p 0 = title
-   * p 1 = company / employment type
-   * p 2 = dates
-   * p 3 = location
-   * p 4+ = description / skills
-   */
-
-  if (paragraphs[2]) {
-    result.dates = paragraphs[2];
-  }
-
-  if (paragraphs[3]) {
-    result.location = paragraphs[3];
-  }
-
   if (paragraphs.length > 4) {
     const additional = paragraphs.slice(4);
 
     const descriptionParts = [];
+
     const skillParts = [];
 
     for (const text of additional) {
@@ -908,42 +1284,35 @@ function extractExperienceItem(item) {
       }
     }
 
-    if (descriptionParts.length) {
+    if (descriptionParts.length > 0) {
       result.description = descriptionParts.join("\n");
     }
 
-    if (skillParts.length) {
+    if (skillParts.length > 0) {
       result.skills = skillParts;
     }
   }
-
-  log("Structured experience result:", result);
 
   return result;
 }
 
 /**
- * Extracts structured Experience data.
+ * Extracts every structured Experience item.
+ *
+ * No four-item limit.
  */
 function getStructuredExperience() {
   log("Starting structured Experience extraction...");
 
-  const container = findSection("profile_ExperienceTopLevelSection");
+  const container = findExperienceSection();
 
   if (!container) {
-    logWarn("Structured Experience container not found");
-
     return [];
   }
 
-  const selector = 'div[componentkey*="entity-collection-item"]';
-
-  const items = Array.from(container.querySelectorAll(selector));
-
-  log("Structured Experience items found:", items.length);
+  const items = getCollectionItems(container);
 
   const results = items
-    .slice(0, 4)
     .map((item, index) => {
       log(`Processing structured Experience item ${index + 1}`);
 
@@ -951,7 +1320,7 @@ function getStructuredExperience() {
     })
     .filter(Boolean);
 
-  log("FINAL structured Experience result:", results);
+  log("FINAL STRUCTURED EXPERIENCE:", results);
 
   return results;
 }
@@ -961,43 +1330,34 @@ function getStructuredExperience() {
  * ============================================================
  */
 
-/**
- * Detailed Education diagnostic.
- *
- * This does NOT attempt to load Education.
- *
- * It simply reports what currently exists in the DOM.
- */
 function debugEducationSection() {
   log("========================================");
+
   log("EDUCATION DEBUG START");
+
   log("========================================");
 
-  const testId = "profile_EducationTopLevelSection";
-
-  const selector = `[data-testid*="${testId}"]`;
-
-  log("Education selector:", selector);
-
-  const container = document.querySelector(selector);
+  const container = findEducationSection();
 
   if (!container) {
-    logError("Education container NOT FOUND");
+    logError("Education container not found.");
 
     const possibleElements = Array.from(
       document.querySelectorAll("[data-testid]")
-    ).filter((el) =>
-      (el.getAttribute("data-testid") || "").toLowerCase().includes("education")
+    ).filter((element) =>
+      (element.getAttribute("data-testid") || "")
+        .toLowerCase()
+        .includes("education")
     );
 
     log(
-      "Possible education-related data-testid elements:",
-      possibleElements.map((el) => ({
-        testid: el.getAttribute("data-testid"),
+      "Possible Education data-testid elements:",
+      possibleElements.map((element) => ({
+        testid: element.getAttribute("data-testid"),
 
-        tag: el.tagName,
+        tag: element.tagName,
 
-        text: getElementText(el).substring(0, 200),
+        text: getElementText(element).substring(0, 200),
       }))
     );
 
@@ -1006,7 +1366,7 @@ function debugEducationSection() {
       .filter(Boolean)
       .filter((text) => text.toLowerCase().includes("education"));
 
-    log("Education headings found:", headings);
+    log("Education headings:", headings);
 
     const educationKeys = Array.from(
       document.querySelectorAll("[componentkey]")
@@ -1015,28 +1375,32 @@ function debugEducationSection() {
       .filter(Boolean)
       .filter((key) => key.toLowerCase().includes("education"));
 
-    log("Education-related componentkeys:", educationKeys);
+    log("Education componentkeys:", educationKeys);
 
-    log("Current scroll position:", window.scrollY);
+    const scrollContainer = findScrollContainer();
 
-    log("Current document height:", document.documentElement.scrollHeight);
+    log("Current scroll container:", scrollContainer);
+
+    log("Current scrollTop:", getScrollTop(scrollContainer));
+
+    log("Current scrollHeight:", getScrollHeight(scrollContainer));
+
+    log("Current clientHeight:", getClientHeight(scrollContainer));
 
     log("EDUCATION DEBUG END");
 
     return;
   }
 
-  log("Education container FOUND");
+  log("Education container found:", container);
 
   log("Education data-testid:", container.getAttribute("data-testid"));
 
   log("Education componentkey:", container.getAttribute("componentkey"));
 
-  const items = Array.from(
-    container.querySelectorAll('[componentkey*="entity-collection-item"]')
-  );
+  const items = getCollectionItems(container);
 
-  log("Education collection item count:", items.length);
+  log("Education item count:", items.length);
 
   items.forEach((item, index) => {
     log("----------------------------------------");
@@ -1045,22 +1409,10 @@ function debugEducationSection() {
 
     log("componentkey:", item.getAttribute("componentkey"));
 
-    const paragraphs = Array.from(item.querySelectorAll("p"));
+    log("Paragraphs:", extractItemParagraphs(item));
 
-    log("Paragraph count:", paragraphs.length);
-
-    paragraphs.forEach((paragraph, paragraphIndex) => {
-      log(`Paragraph ${paragraphIndex + 1}:`, getElementText(paragraph));
-    });
-
-    log("Raw item:", item);
+    log("Raw element:", item);
   });
-
-  const allParagraphs = Array.from(container.querySelectorAll("p")).map((p) =>
-    getElementText(p)
-  );
-
-  log("ALL education paragraph texts:", allParagraphs);
 
   log("Education container HTML preview:");
 
@@ -1081,61 +1433,96 @@ function debugEducationSection() {
 /**
  * Retrieves all profile details.
  *
- * @returns {Object}
+ * IMPORTANT:
+ * The complete page scroll is performed before extracting
+ * Experience and Education.
  */
 async function getProfileDetails() {
   log("========================================");
+
   log("GET PROFILE DETAILS START");
+
   log("========================================");
 
   reportProgress("🚀 Starting LinkedIn profile extraction...");
 
-  // ----------------------------------------------------------
-  // NAME
-  // ----------------------------------------------------------
+  /* ----------------------------------------------------------
+   * STEP 1
+   * LOAD THE COMPLETE PROFILE
+   * ----------------------------------------------------------
+   */
+
+  try {
+    await scrollPageFromTopToBottom();
+  } catch (error) {
+    logError("Full-page scrolling failed:", error);
+
+    reportProgress(
+      "⚠️ Profile scrolling encountered an error. Extracting available content."
+    );
+  }
+
+  /* ----------------------------------------------------------
+   * STEP 2
+   * EXTRACT NAME
+   * ----------------------------------------------------------
+   */
 
   const name = getProfileName();
 
-  // ----------------------------------------------------------
-  // PROFILE PICTURE
-  // ----------------------------------------------------------
+  /* ----------------------------------------------------------
+   * STEP 3
+   * EXTRACT PROFILE PICTURE
+   * ----------------------------------------------------------
+   */
 
   const profilePicUrl = getProfilePictureUrl();
 
-  // ----------------------------------------------------------
-  // ABOUT
-  // ----------------------------------------------------------
+  /* ----------------------------------------------------------
+   * STEP 4
+   * EXTRACT ABOUT
+   * ----------------------------------------------------------
+   */
 
   const description = getProfileDescription();
 
-  // ----------------------------------------------------------
-  // EXPERIENCE
-  // ----------------------------------------------------------
+  /* ----------------------------------------------------------
+   * STEP 5
+   * EXTRACT ALL EXPERIENCE
+   * ----------------------------------------------------------
+   */
 
   const experienceDetails = processExperienceSection();
 
-  // ----------------------------------------------------------
-  // EDUCATION
-  //
-  // This function performs at most ONE lazy-load attempt.
-  // ----------------------------------------------------------
+  /* ----------------------------------------------------------
+   * STEP 6
+   * EXTRACT ALL EDUCATION
+   * ----------------------------------------------------------
+   */
 
-  const educationDetails = await processEducationSection();
+  const educationDetails = processEducationSection();
 
-  // ----------------------------------------------------------
-  // FINAL OBJECT
-  // ----------------------------------------------------------
+  /* ----------------------------------------------------------
+   * FINAL RESULT
+   * ----------------------------------------------------------
+   */
 
   const details = {
     name,
+
     profilePicUrl,
+
     experienceDetails,
+
     educationDetails,
+
     description,
   };
 
   log("========================================");
+
   log("FINAL PROFILE DETAILS");
+
   log("========================================");
 
   log(details);
@@ -1143,7 +1530,9 @@ async function getProfileDetails() {
   reportProgress("✅ All profile details extracted.");
 
   log("========================================");
+
   log("GET PROFILE DETAILS COMPLETE");
+
   log("========================================");
 
   return details;
@@ -1154,21 +1543,29 @@ async function getProfileDetails() {
  * ============================================================
  */
 
-/**
- * Optional helper for consumers that want structured
- * Experience data.
- */
 async function getProfileDetailsStructured() {
-  log("Starting structured profile extraction...");
+  log("========================================");
+
+  log("STRUCTURED PROFILE EXTRACTION START");
+
+  log("========================================");
 
   reportProgress("🔍 Starting structured profile extraction...");
 
+  /**
+   * getProfileDetails() already performs the complete
+   * top-to-bottom loading pass.
+   */
   const details = await getProfileDetails();
 
+  /**
+   * Extract structured Experience from the now-loaded DOM.
+   */
   const structuredExperience = getStructuredExperience();
 
   const result = {
     ...details,
+
     structuredExperience,
   };
 
@@ -1182,18 +1579,19 @@ async function getProfileDetailsStructured() {
  * ============================================================
  */
 
-/**
- * Listen for requests from popup/background script.
- */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   log("========================================");
+
   log("MESSAGE RECEIVED");
+
   log("Message:", message);
+
   log("Sender:", sender);
+
   log("========================================");
 
   if (!message || !message.action) {
-    logWarn("Message has no action");
+    logWarn("Message has no action.");
 
     return;
   }
@@ -1206,15 +1604,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "getProfileDetails") {
     log("Action: getProfileDetails");
 
-    /**
-     * IMPORTANT:
-     *
-     * getProfileDetails() is async because Education may
-     * need one lazy-load wait.
-     */
     getProfileDetails()
       .then((details) => {
-        log("Sending profile details to background/popup:");
+        log("Sending profile details:");
 
         log(details);
 
@@ -1234,13 +1626,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           description: null,
 
-          error: error.message || String(error),
+          error: error?.message || String(error),
         });
       });
 
     /**
-     * Keep the message channel open because the response
-     * happens asynchronously.
+     * Keep the Chrome message channel open because
+     * getProfileDetails() is asynchronous.
      */
     return true;
   }
@@ -1277,7 +1669,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
           structuredExperience: [],
 
-          error: error.message || String(error),
+          error: error?.message || String(error),
         });
       });
 
@@ -1304,7 +1696,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({
         success: false,
 
-        error: error.message || String(error),
+        error: error?.message || String(error),
       });
     }
 
